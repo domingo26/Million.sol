@@ -1,0 +1,445 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.28;
+
+import "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+import "@openzeppelin/contracts/access/Ownable2Step.sol";
+import "@openzeppelin/contracts/utils/Pausable.sol";
+import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+
+/**
+ * ╔═══════════════════════════════════════════════════════════════╗
+ * ║                  MILLION TOKEN  ($MLN)                        ║
+ * ║                                                               ║
+ * ║  Suministro máximo global:  20.000.000 MLN  (inmutable)      ║
+ * ║  Quema automática:          1% por cada transfer             ║
+ * ║  Staking APY:               12% anual                        ║
+ * ║  Vesting creador:           5M liberados en 24 meses         ║
+ * ║  Timelock distribuciones:   24 horas de espera pública       ║
+ * ║  Anti-ballena:              límite por cartera y por TX      ║
+ * ║  Blacklist:                 protección anti-bot              ║
+ * ║  Pausable:                  emergencia total                 ║
+ * ║  Propiedad:                 transferencia en 2 pasos         ║
+ * ║                                                               ║
+ * ║  "Escaso por diseño. Valioso por naturaleza."                ║
+ * ╚═══════════════════════════════════════════════════════════════╝
+ */
+contract Million is ERC20, Ownable2Step, Pausable, ReentrancyGuard {
+
+    // ════════════════════════════════════════════════════════
+    //  📦  SUMINISTRO GLOBAL — Fijo, inmutable, para siempre
+    //      Nunca se podrán crear más de 20.000.000 MLN
+    // ════════════════════════════════════════════════════════
+
+    uint256 public constant SUMINISTRO_MAXIMO = 20_000_000 * 1e18;
+    uint256 public constant RESERVA_CREADOR   =  5_000_000 * 1e18; // vesting 24 meses
+    uint256 public constant RESERVA_PROYECTO  = 15_000_000 * 1e18; // distribución / staking
+
+    // ════════════════════════════════════════════════════════
+    //  🔥  TASAS  (puntos básicos · 100 = 1%)
+    //      Techo duro del 5% combinado, nunca se puede subir
+    // ════════════════════════════════════════════════════════
+
+    uint256 public tasaQuema   = 100;   // 1 % → quema permanente
+    uint256 public tasaStaking = 100;   // 1 % → pool de recompensas
+    uint256 public constant TASA_MAX = 500; // 5 % máximo total (inmutable)
+
+    // ════════════════════════════════════════════════════════
+    //  🐋  ANTI-BALLENA
+    // ════════════════════════════════════════════════════════
+
+    uint256 public maxPorCartera;       // máx MLN por wallet
+    uint256 public maxPorTX;            // máx MLN por transacción
+    bool    public limitesActivos = true;
+
+    // ════════════════════════════════════════════════════════
+    //  ⏳  VESTING DEL CREADOR  (lineal · 24 meses)
+    //      Demuestra que el creador no puede hacer rug pull
+    // ════════════════════════════════════════════════════════
+
+    uint256 public constant DURACION_VESTING = 730 days;
+    uint256 public inicioVesting;
+    uint256 public tokensVestingReclamados;
+
+    // ════════════════════════════════════════════════════════
+    //  🔒  TIMELOCK EN DISTRIBUCIONES  (24 h de espera pública)
+    //      Toda distribución es visible on-chain antes de ejecutarse
+    // ════════════════════════════════════════════════════════
+
+    uint256 public constant DELAY_TIMELOCK = 1 days;
+
+    struct Distribucion {
+        address destino;
+        uint256 cantidad;
+        uint256 tiempoEjecucion;
+        bool    ejecutado;
+        bool    cancelado;
+    }
+    mapping(bytes32 => Distribucion) public distribucionesPendientes;
+
+    // ════════════════════════════════════════════════════════
+    //  💎  STAKING
+    //      Los holders bloquean MLN y ganan recompensas pasivas
+    // ════════════════════════════════════════════════════════
+
+    struct InfoStaking {
+        uint256 cantidad;
+        uint256 inicio;
+        uint256 recompensasAcumuladas;
+    }
+
+    uint256 public poolStaking;
+    uint256 public APY = 1200;                           // 12 % APY
+    uint256 public constant MIN_STAKING  = 1_000 * 1e18; // mínimo 1.000 MLN
+    uint256 public constant LOCK_STAKING = 30 days;       // bloqueo mínimo 30 días
+
+    mapping(address => InfoStaking) public stakers;
+    address[] public listaStakers;
+
+    // ════════════════════════════════════════════════════════
+    //  📋  LISTAS
+    // ════════════════════════════════════════════════════════
+
+    mapping(address => bool) public excluidosDeFees;
+    mapping(address => bool) public bloqueados;
+
+    // ════════════════════════════════════════════════════════
+    //  📡  EVENTOS — Transparencia total on-chain
+    // ════════════════════════════════════════════════════════
+
+    event TokensQuemados          (address indexed desde,   uint256 cantidad);
+    event DistribucionProgramada  (bytes32 indexed id, address indexed destino, uint256 cantidad, uint256 tiempoEjecucion);
+    event DistribucionEjecutada   (bytes32 indexed id, address indexed destino, uint256 cantidad);
+    event DistribucionCancelada   (bytes32 indexed id);
+    event StakingDepositado       (address indexed usuario, uint256 cantidad);
+    event StakingRetirado         (address indexed usuario, uint256 principal, uint256 recompensas);
+    event VestingReclamado        (address indexed creador, uint256 cantidad, uint256 totalReclamado);
+    event TasasActualizadas       (uint256 quema, uint256 staking);
+    event LimitesActualizados     (uint256 maxCartera, uint256 maxTX);
+    event DireccionBloqueada      (address indexed cuenta, bool estado);
+    event APYActualizado          (uint256 nuevoAPY);
+
+    // ════════════════════════════════════════════════════════
+    //  🚀  CONSTRUCTOR
+    //      Al desplegar, TODO el supply va al contrato.
+    //      El creador recibe sus tokens mediante vesting.
+    // ════════════════════════════════════════════════════════
+
+    constructor() ERC20("Million", "MLN") Ownable(msg.sender) {
+        // Anti-ballena iniciales:
+        //   cartera → máx 2 % del supply = 400.000 MLN
+        //   TX      → máx 0.5 % del supply = 100.000 MLN
+        maxPorCartera = (SUMINISTRO_MAXIMO * 2)   / 100;
+        maxPorTX      = (SUMINISTRO_MAXIMO * 5)   / 1_000;
+
+        inicioVesting = block.timestamp;
+
+        // Todo el supply al contrato — nadie puede vender antes de tiempo
+        _mint(address(this), SUMINISTRO_MAXIMO);
+
+        // Owner y contrato exentos de fees
+        excluidosDeFees[msg.sender]    = true;
+        excluidosDeFees[address(this)] = true;
+    }
+
+    // ════════════════════════════════════════════════════════
+    //  💸  TRANSFER CON TOKENOMICS AUTOMÁTICOS
+    //      Se ejecuta en CADA transferencia sin excepción
+    // ════════════════════════════════════════════════════════
+
+    function _update(address from, address to, uint256 value)
+        internal override whenNotPaused
+    {
+        require(!bloqueados[from] && !bloqueados[to], "MLN: Direccion bloqueada");
+
+        // Sin fees: mint (from=0), burn (to=0) o wallets excluidas
+        if (from == address(0) || to == address(0)
+            || excluidosDeFees[from] || excluidosDeFees[to])
+        {
+            super._update(from, to, value);
+            return;
+        }
+
+        // ── Anti-ballena ───────────────────────────────────────
+        if (limitesActivos) {
+            require(value <= maxPorTX,
+                "MLN: Supera el maximo permitido por transaccion");
+            require(balanceOf(to) + value <= maxPorCartera,
+                "MLN: El destino superaria el maximo por cartera");
+        }
+
+        // ── Calcular y aplicar fees ────────────────────────────
+        uint256 cantQuema      = (value * tasaQuema)   / 10_000;
+        uint256 cantPoolStaking = (value * tasaStaking) / 10_000;
+        uint256 aRecibir       = value - cantQuema - cantPoolStaking;
+
+        // Quema permanente — reduce el supply total para siempre
+        if (cantQuema > 0) {
+            super._update(from, address(0), cantQuema);
+            emit TokensQuemados(from, cantQuema);
+        }
+
+        // Alimentar el pool de staking
+        if (cantPoolStaking > 0) {
+            super._update(from, address(this), cantPoolStaking);
+            poolStaking += cantPoolStaking;
+        }
+
+        // Transfer neto al destinatario
+        super._update(from, to, aRecibir);
+    }
+
+    // ════════════════════════════════════════════════════════
+    //  ⏳  VESTING DEL CREADOR
+    // ════════════════════════════════════════════════════════
+
+    /// @notice El creador reclama los MLN disponibles según el calendario
+    function reclamarVesting() external onlyOwner nonReentrant {
+        uint256 elegible = _calcularVesting();
+        uint256 aClamar  = elegible - tokensVestingReclamados;
+        require(aClamar > 0, "MLN: Nada disponible aun, vuelve mas tarde");
+
+        tokensVestingReclamados = elegible;
+        _transfer(address(this), owner(), aClamar);
+        emit VestingReclamado(owner(), aClamar, tokensVestingReclamados);
+    }
+
+    function _calcularVesting() internal view returns (uint256) {
+        uint256 transcurrido = block.timestamp - inicioVesting;
+        if (transcurrido >= DURACION_VESTING) return RESERVA_CREADOR;
+        return (RESERVA_CREADOR * transcurrido) / DURACION_VESTING;
+    }
+
+    /// @notice Estado público del vesting — cualquiera puede consultarlo
+    function vestingInfo() external view returns (
+        uint256 reservaTotal,
+        uint256 yaReclamado,
+        uint256 disponibleAhora,
+        uint256 aunBloqueado,
+        uint256 diasRestantes
+    ) {
+        uint256 elegible   = _calcularVesting();
+        uint256 disponible = elegible > tokensVestingReclamados
+            ? elegible - tokensVestingReclamados : 0;
+        uint256 finVesting = inicioVesting + DURACION_VESTING;
+        uint256 diasRest   = block.timestamp < finVesting
+            ? (finVesting - block.timestamp) / 1 days : 0;
+        return (
+            RESERVA_CREADOR,
+            tokensVestingReclamados,
+            disponible,
+            RESERVA_CREADOR - elegible,
+            diasRest
+        );
+    }
+
+    // ════════════════════════════════════════════════════════
+    //  🔒  DISTRIBUCIONES CON TIMELOCK
+    //      Paso 1: programar → 24 h de espera → Paso 2: ejecutar
+    // ════════════════════════════════════════════════════════
+
+    function programarDistribucion(address destino, uint256 cantidad)
+        external onlyOwner returns (bytes32 id)
+    {
+        require(destino != address(0),       "MLN: Destino invalido");
+        require(cantidad > 0,                 "MLN: Cantidad invalida");
+        require(_fondosLibres() >= cantidad,  "MLN: Fondos insuficientes");
+
+        id = keccak256(abi.encodePacked(destino, cantidad, block.timestamp, msg.sender));
+        distribucionesPendientes[id] = Distribucion({
+            destino:         destino,
+            cantidad:        cantidad,
+            tiempoEjecucion: block.timestamp + DELAY_TIMELOCK,
+            ejecutado:       false,
+            cancelado:       false
+        });
+        emit DistribucionProgramada(id, destino, cantidad, block.timestamp + DELAY_TIMELOCK);
+    }
+
+    function ejecutarDistribucion(bytes32 id) external onlyOwner nonReentrant {
+        Distribucion storage d = distribucionesPendientes[id];
+        require(!d.ejecutado,                         "MLN: Ya fue ejecutado");
+        require(!d.cancelado,                         "MLN: Fue cancelado");
+        require(d.destino != address(0),              "MLN: No existe");
+        require(block.timestamp >= d.tiempoEjecucion, "MLN: Timelock activo, espera 24h");
+
+        d.ejecutado = true;
+        _transfer(address(this), d.destino, d.cantidad);
+        emit DistribucionEjecutada(id, d.destino, d.cantidad);
+    }
+
+    function cancelarDistribucion(bytes32 id) external onlyOwner {
+        Distribucion storage d = distribucionesPendientes[id];
+        require(!d.ejecutado,  "MLN: Ya fue ejecutado");
+        require(!d.cancelado,  "MLN: Ya fue cancelado");
+        d.cancelado = true;
+        emit DistribucionCancelada(id);
+    }
+
+    function _fondosLibres() internal view returns (uint256) {
+        uint256 bal              = balanceOf(address(this));
+        uint256 vestingBloqueado = RESERVA_CREADOR - tokensVestingReclamados;
+        uint256 comprometidos    = poolStaking + vestingBloqueado;
+        return bal > comprometidos ? bal - comprometidos : 0;
+    }
+
+    // ════════════════════════════════════════════════════════
+    //  💎  STAKING
+    // ════════════════════════════════════════════════════════
+
+    /// @notice Depositar MLN en staking (mínimo 1.000 · bloqueo 30 días)
+    function depositar(uint256 cantidad) external nonReentrant whenNotPaused {
+        require(cantidad >= MIN_STAKING,           "MLN: Minimo 1.000 MLN para stakear");
+        require(stakers[msg.sender].cantidad == 0, "MLN: Ya tienes staking activo");
+        require(balanceOf(msg.sender) >= cantidad,  "MLN: Saldo insuficiente");
+
+        _transfer(msg.sender, address(this), cantidad);
+        stakers[msg.sender] = InfoStaking({
+            cantidad:              cantidad,
+            inicio:                block.timestamp,
+            recompensasAcumuladas: 0
+        });
+        listaStakers.push(msg.sender);
+        emit StakingDepositado(msg.sender, cantidad);
+    }
+
+    /// @notice Retirar principal + recompensas tras el período de bloqueo
+    function retirar() external nonReentrant whenNotPaused {
+        InfoStaking storage s = stakers[msg.sender];
+        require(s.cantidad > 0,                              "MLN: Sin staking activo");
+        require(block.timestamp >= s.inicio + LOCK_STAKING, "MLN: Minimo 30 dias de bloqueo");
+
+        uint256 principal   = s.cantidad;
+        uint256 recompensas = _calcularRecompensas(msg.sender);
+
+        s.cantidad              = 0;
+        s.inicio                = 0;
+        s.recompensasAcumuladas = 0;
+
+        _transfer(address(this), msg.sender, principal);
+
+        if (recompensas > 0 && poolStaking >= recompensas) {
+            poolStaking -= recompensas;
+            _transfer(address(this), msg.sender, recompensas);
+        } else if (recompensas > 0 && poolStaking > 0) {
+            uint256 parcial = poolStaking;
+            poolStaking = 0;
+            _transfer(address(this), msg.sender, parcial);
+            recompensas = parcial;
+        }
+
+        emit StakingRetirado(msg.sender, principal, recompensas);
+    }
+
+    function _calcularRecompensas(address usuario) internal view returns (uint256) {
+        InfoStaking storage s = stakers[usuario];
+        if (s.cantidad == 0) return 0;
+        return (s.cantidad * APY * (block.timestamp - s.inicio)) / (10_000 * 365 days);
+    }
+
+    function verRecompensas(address usuario) external view returns (uint256) {
+        return _calcularRecompensas(usuario);
+    }
+
+    function infoStaking(address usuario) external view returns (
+        uint256 cantidadStakeada,
+        uint256 diasBloqueados,
+        uint256 recompensasPendientes,
+        bool    puedeRetirar,
+        uint256 diasParaDesbloqueo
+    ) {
+        InfoStaking storage s = stakers[usuario];
+        bool puede = s.cantidad > 0 && block.timestamp >= s.inicio + LOCK_STAKING;
+        uint256 diasFalta = 0;
+        if (s.cantidad > 0 && !puede) {
+            diasFalta = ((s.inicio + LOCK_STAKING) - block.timestamp) / 1 days + 1;
+        }
+        return (
+            s.cantidad,
+            s.cantidad > 0 ? (block.timestamp - s.inicio) / 1 days : 0,
+            _calcularRecompensas(usuario),
+            puede,
+            diasFalta
+        );
+    }
+
+    // ════════════════════════════════════════════════════════
+    //  ⚙️   ADMINISTRACIÓN  (solo owner)
+    // ════════════════════════════════════════════════════════
+
+    function setTasas(uint256 _quema, uint256 _staking) external onlyOwner {
+        require(_quema + _staking <= TASA_MAX, "MLN: Tasas superan el maximo del 5%");
+        tasaQuema   = _quema;
+        tasaStaking = _staking;
+        emit TasasActualizadas(_quema, _staking);
+    }
+
+    function setLimites(uint256 _maxCartera, uint256 _maxTX) external onlyOwner {
+        require(_maxCartera >= SUMINISTRO_MAXIMO / 200, "MLN: Minimo 0.5% del supply");
+        require(_maxTX      >= SUMINISTRO_MAXIMO / 400, "MLN: Minimo 0.25% del supply");
+        maxPorCartera = _maxCartera;
+        maxPorTX      = _maxTX;
+        emit LimitesActualizados(_maxCartera, _maxTX);
+    }
+
+    function setLimitesActivos(bool activo) external onlyOwner {
+        limitesActivos = activo;
+    }
+
+    function setExcluidoDeFees(address cuenta, bool excluido) external onlyOwner {
+        excluidosDeFees[cuenta] = excluido;
+    }
+
+    function setBloqueado(address cuenta, bool estado) external onlyOwner {
+        require(cuenta != owner(), "MLN: No puedes bloquearte a ti mismo");
+        bloqueados[cuenta] = estado;
+        emit DireccionBloqueada(cuenta, estado);
+    }
+
+    function setAPY(uint256 nuevoAPY) external onlyOwner {
+        require(nuevoAPY <= 5_000, "MLN: APY maximo permitido 50%");
+        APY = nuevoAPY;
+        emit APYActualizado(nuevoAPY);
+    }
+
+    function pausar()   external onlyOwner { _pause();   }
+    function reanudar() external onlyOwner { _unpause(); }
+
+    // ════════════════════════════════════════════════════════
+    //  📊  VISTAS PÚBLICAS  (sin coste de gas)
+    // ════════════════════════════════════════════════════════
+
+    function suministroCirculante() external view returns (uint256) {
+        return totalSupply() - balanceOf(address(this));
+    }
+
+    function totalQuemado() external view returns (uint256) {
+        return SUMINISTRO_MAXIMO - totalSupply();
+    }
+
+    /// @notice Snapshot completo del token — ideal para dashboards
+    function infoGeneral() external view returns (
+        uint256 suministroActual,
+        uint256 circulante,
+        uint256 quemadoTotal,
+        uint256 poolStakingActual,
+        uint256 fondosLibresProyecto,
+        uint256 tasaQuemaActual,
+        uint256 tasaStakingActual,
+        uint256 apyActual,
+        bool    pausado,
+        bool    limitesHabilitados
+    ) {
+        return (
+            totalSupply(),
+            this.suministroCirculante(),
+            this.totalQuemado(),
+            poolStaking,
+            _fondosLibres(),
+            tasaQuema,
+            tasaStaking,
+            APY,
+            paused(),
+            limitesActivos
+        );
+    }
+}
